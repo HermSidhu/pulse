@@ -65,12 +65,6 @@ npm run build
 npm run package
 ```
 
-### Network inspection (Proxyman)
-
-```bash
-PROXYMAN=1 npm run dev
-```
-
 ## Tech stack
 
 - [Electron](https://www.electronjs.org/) — app shell
