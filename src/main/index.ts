@@ -1,0 +1,534 @@
+import { app, BrowserWindow, Tray, nativeImage, ipcMain, screen, Notification, Menu, shell } from 'electron'
+import { join } from 'path'
+import { v4 as uuidv4 } from 'uuid'
+import * as store from './store'
+import { searchStocks, getStockQuote } from './services/yahooSearch'
+import { StockDataService } from './services/stockDataService'
+import { AlertEngine } from './services/alertEngine'
+import type { Alert, PulseStateEvent } from '../shared/types'
+import { IPC, DURATION_MS } from '../shared/types'
+
+// Route traffic through Proxyman in dev for network inspection
+// Proxyman listens on 9090 by default — toggle with PROXYMAN=1
+if (process.env.PROXYMAN) {
+  app.commandLine.appendSwitch('proxy-server', 'http://127.0.0.1:9090')
+  app.commandLine.appendSwitch('ignore-certificate-errors')
+}
+
+// Set app name early so macOS shows "Pulse" in notifications/menus
+app.setName('Pulse')
+
+// Set pulse icon as app icon (affects notifications on macOS in dev mode)
+const pulseIconPath = join(__dirname, '../../resources/pulse-icon.png')
+let pulseAppIcon: Electron.NativeImage | null = null
+try {
+  const img = nativeImage.createFromPath(pulseIconPath)
+  if (!img.isEmpty()) {
+    pulseAppIcon = img
+    app.dock?.setIcon(pulseAppIcon)
+  }
+} catch { /* ignore if icon not found */ }
+
+// Prevent multiple instances
+const gotTheLock = app.requestSingleInstanceLock()
+if (!gotTheLock) {
+  app.quit()
+}
+
+let tray: Tray | null = null
+let popupWindow: BrowserWindow | null = null
+let settingsWindow: BrowserWindow | null = null
+let overlayWindow: BrowserWindow | null = null
+let stockDataService: StockDataService | null = null
+let alertEngine: AlertEngine | null = null
+let pulseHideTimeout: NodeJS.Timeout | null = null
+
+// Hide from dock on macOS
+if (process.platform === 'darwin') {
+  app.dock?.hide()
+}
+
+function getPreloadPath(): string {
+  return join(__dirname, '../preload/index.js')
+}
+
+function getRendererURL(hash: string): string {
+  // In dev, use the dev server; in prod, use the built file
+  if (process.env.ELECTRON_RENDERER_URL) {
+    return `${process.env.ELECTRON_RENDERER_URL}#${hash}`
+  }
+  return `file://${join(__dirname, '../renderer/index.html')}#${hash}`
+}
+
+function createPopupWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 320,
+    height: 480,
+    show: false,
+    frame: false,
+    resizable: false,
+    skipTaskbar: true,
+    transparent: true,
+    webPreferences: {
+      preload: getPreloadPath(),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  })
+
+  win.loadURL(getRendererURL('popup'))
+
+  // Hide on blur — but only after the window has been visible for at least 300ms
+  // to prevent the tray click's own focus-steal from immediately closing it
+  let showTime = 0
+  win.on('show', () => { showTime = Date.now() })
+  win.on('blur', () => {
+    if (Date.now() - showTime > 300) win.hide()
+  })
+
+  // Hide instead of destroy on close
+  win.on('close', (e) => {
+    e.preventDefault()
+    win.hide()
+  })
+
+  return win
+}
+
+function createSettingsWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 580,
+    height: 560,
+    show: false,
+    titleBarStyle: 'hiddenInset',
+    webPreferences: {
+      preload: getPreloadPath(),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  })
+
+  win.loadURL(getRendererURL('settings'))
+
+  // Show dock icon when settings is visible, hide when it closes
+  win.on('show', () => {
+    app.dock?.show()
+    if (pulseAppIcon) app.dock?.setIcon(pulseAppIcon)
+  })
+  win.on('hide', () => app.dock?.hide())
+
+  // Hide instead of destroy on close
+  win.on('close', (e) => {
+    e.preventDefault()
+    win.hide()
+  })
+
+  return win
+}
+
+function createOverlayWindow(): BrowserWindow {
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize
+
+  const win = new BrowserWindow({
+    width,
+    height,
+    x: 0,
+    y: 0,
+    show: false,
+    transparent: true,
+    frame: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    focusable: false,
+    type: 'panel',
+    webPreferences: {
+      preload: getPreloadPath(),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  })
+
+  win.loadURL(getRendererURL('overlay'))
+  win.setAlwaysOnTop(true, 'screen-saver')
+  win.setIgnoreMouseEvents(true)
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+
+  // Hide instead of destroy on close
+  win.on('close', (e) => {
+    e.preventDefault()
+    win.hide()
+  })
+
+  return win
+}
+
+function setupAppMenu(): void {
+  const appMenu = Menu.buildFromTemplate([
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' }
+      ]
+    }
+  ])
+  Menu.setApplicationMenu(appMenu)
+}
+
+function createTray(): void {
+  // Load pre-rendered 🦅 emoji PNG (generated by scripts/generate-tray-icon via Swift/AppKit)
+  const iconPath = join(__dirname, '../../resources/tray-icon@2x.png')
+  let icon: Electron.NativeImage
+  try {
+    icon = nativeImage.createFromPath(iconPath)
+  } catch {
+    icon = nativeImage.createEmpty()
+  }
+
+  tray = new Tray(icon)
+  tray.setToolTip('Pulse')
+
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: 'Open Pulse',
+      click: () => {
+        if (!popupWindow || popupWindow.isDestroyed()) return
+        const trayBounds = tray!.getBounds()
+        const windowBounds = popupWindow.getBounds()
+        const x = Math.round(trayBounds.x + trayBounds.width / 2 - windowBounds.width / 2)
+        const y = Math.round(trayBounds.y + trayBounds.height + 4)
+        popupWindow.setPosition(x, y)
+        popupWindow.show()
+      }
+    },
+    {
+      label: 'Settings',
+      click: () => {
+        if (settingsWindow && !settingsWindow.isDestroyed()) {
+          settingsWindow.show()
+          settingsWindow.focus()
+        }
+      }
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit Pulse',
+      accelerator: 'CmdOrCtrl+Q',
+      click: () => {
+        // Remove close guards so windows actually close
+        ;[popupWindow, settingsWindow, overlayWindow].forEach(win => {
+          if (win && !win.isDestroyed()) win.removeAllListeners('close')
+        })
+        app.quit()
+      }
+    }
+  ])
+
+  tray.on('right-click', () => tray!.popUpContextMenu(contextMenu))
+
+  tray.on('click', () => {
+    if (!popupWindow || popupWindow.isDestroyed()) return
+    if (popupWindow.isVisible()) {
+      popupWindow.hide()
+      return
+    }
+
+    // Position below tray icon
+    const trayBounds = tray!.getBounds()
+    const windowBounds = popupWindow.getBounds()
+    const x = Math.round(trayBounds.x + trayBounds.width / 2 - windowBounds.width / 2)
+    const y = Math.round(trayBounds.y + trayBounds.height + 4)
+    popupWindow.setPosition(x, y)
+    popupWindow.show()
+    // Push fresh alert list and current data source
+    setImmediate(() => {
+      broadcastAlerts()
+      if (stockDataService) {
+        safeSend(popupWindow, IPC.DATA_SOURCE, stockDataService.activeSource)
+      }
+    })
+  })
+}
+
+function setupIPC(): void {
+  // Finnhub API key health check
+  ipcMain.handle(IPC.FINNHUB_TEST, async (_, apiKey: string) => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
+    try {
+      const res = await fetch(`https://finnhub.io/api/v1/quote?symbol=AAPL&token=${encodeURIComponent(apiKey)}`, { signal: controller.signal })
+      if (!res.ok) return { ok: false }
+      const data = await res.json() as any
+      return { ok: typeof data.c === 'number' && data.c > 0 }
+    } catch {
+      return { ok: false }
+    } finally {
+      clearTimeout(timer)
+    }
+  })
+
+  // Stock search
+  ipcMain.handle(IPC.STOCK_SEARCH, async (_, query: string) => {
+    return searchStocks(query)
+  })
+
+  // Stock quote
+  ipcMain.handle(IPC.STOCK_QUOTE, async (_, symbol: string) => {
+    return getStockQuote(symbol)
+  })
+
+  // Alert CRUD
+  ipcMain.handle(IPC.ALERT_ADD, async (_, alertData) => {
+    const alert: Alert = {
+      id: uuidv4(),
+      symbol: alertData.symbol,
+      name: alertData.name,
+      direction: alertData.direction,
+      targetPrice: alertData.targetPrice,
+      duration: alertData.duration,
+      createdAt: Date.now(),
+      active: true,
+      ...(alertData.logoUrl ? { logoUrl: alertData.logoUrl } : {})
+    }
+    store.addAlert(alert)
+
+    // Subscribe to price updates for this symbol
+    if (stockDataService) {
+      stockDataService.addSymbol(alert.symbol)
+    }
+
+    // Broadcast updated list to all windows
+    broadcastAlerts()
+    return alert
+  })
+
+  ipcMain.handle(IPC.ALERT_UPDATE, async (_, id: string, updates: {
+    direction?: 'above' | 'below'
+    targetPrice?: number
+    duration?: string
+  }) => {
+    store.updateAlert(id, updates)
+    broadcastAlerts()
+  })
+
+  ipcMain.handle(IPC.ALERT_REMOVE, async (_, id: string) => {
+    const alerts = store.getAlerts()
+    const alert = alerts.find(a => a.id === id)
+    store.removeAlert(id)
+
+    // Check if any other alert uses this symbol
+    const remaining = store.getAlerts()
+    if (alert && !remaining.some(a => a.symbol === alert.symbol && a.active)) {
+      stockDataService?.removeSymbol(alert.symbol)
+    }
+
+    broadcastAlerts()
+  })
+
+  ipcMain.handle(IPC.ALERT_LIST, async () => {
+    return store.getAlerts()
+  })
+
+  // Settings
+  ipcMain.handle(IPC.SETTINGS_GET, async () => {
+    return store.getSettings()
+  })
+
+  ipcMain.handle(IPC.SETTINGS_SET, async (_, updates) => {
+    const settings = store.setSettings(updates)
+
+    // Handle launch at login
+    if ('launchAtLogin' in updates) {
+      app.setLoginItemSettings({
+        openAtLogin: settings.launchAtLogin,
+        openAsHidden: true
+      })
+    }
+
+    // Reconnect Finnhub when API key is saved
+    if ('finnhubApiKey' in updates && stockDataService) {
+      if (settings.finnhubApiKey) {
+        stockDataService.reconnectFinnhub(settings.finnhubApiKey).then(() => {
+          safeSend(popupWindow, IPC.DATA_SOURCE, stockDataService!.activeSource)
+          safeSend(settingsWindow, IPC.DATA_SOURCE, stockDataService!.activeSource)
+        })
+      }
+    }
+
+    // Update Yahoo polling interval live
+    if ('yahooIntervalSeconds' in updates && stockDataService) {
+      stockDataService.updateYahooInterval(settings.yahooIntervalSeconds * 1000)
+    }
+
+    return settings
+  })
+
+  // Reset all data
+  ipcMain.handle(IPC.RESET_ALL, async () => {
+    store.resetAll()
+    if (stockDataService) stockDataService.stop()
+    tray?.destroy()
+    tray = null
+    ;[popupWindow, settingsWindow, overlayWindow].forEach(win => {
+      if (win && !win.isDestroyed()) win.removeAllListeners('close')
+    })
+    app.relaunch()
+    app.exit(0)
+  })
+
+  // Open settings window, optionally navigating to a tab
+  ipcMain.on('app:open-external', (_, url: string) => {
+    shell.openExternal(url)
+  })
+
+  ipcMain.on(IPC.OPEN_SETTINGS, (_, tab?: string) => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.show()
+      settingsWindow.focus()
+      if (tab) {
+        setImmediate(() => {
+          if (settingsWindow && !settingsWindow.isDestroyed()) {
+            try { settingsWindow.webContents.send(IPC.SETTINGS_SET_TAB, tab) } catch { /* ignore */ }
+          }
+        })
+      }
+    }
+  })
+}
+
+function safeSend(win: BrowserWindow | null, channel: string, ...args: any[]): void {
+  if (!win || win.isDestroyed()) return
+  if (!win.isVisible()) return
+  const wc = win.webContents
+  if (!wc || wc.isDestroyed() || wc.isCrashed()) return
+  // Guard against "Render frame was disposed" — check loading state
+  if (wc.getURL() === '') return
+  try {
+    wc.send(channel, ...args)
+  } catch {
+    // Render frame may be disposed — ignore
+  }
+}
+
+function broadcastAlerts(): void {
+  const alerts = store.getAlerts()
+  safeSend(popupWindow, IPC.ALERT_LIST, alerts)
+  safeSend(settingsWindow, IPC.ALERT_LIST, alerts)
+}
+
+function deactivateExpiredAlerts(): void {
+  const alerts = store.getAlerts()
+  const now = Date.now()
+  for (const alert of alerts) {
+    if (!alert.active) continue
+    if (alert.duration === 'once' || alert.duration === 'indefinite') continue
+    const durationMs = DURATION_MS[alert.duration as keyof typeof DURATION_MS]
+    if (durationMs && now > alert.createdAt + durationMs) {
+      store.updateAlert(alert.id, { active: false })
+    }
+  }
+}
+
+function startServices(): void {
+  // Clean up any alerts that expired while the app was closed
+  deactivateExpiredAlerts()
+
+  const settings = store.getSettings()
+  const alerts = store.getAlerts().filter(a => a.active)
+  const symbols = [...new Set(alerts.map(a => a.symbol))]
+
+  // Stock data service
+  stockDataService = new StockDataService()
+
+  stockDataService.on('prices', (updates) => {
+    // Forward to renderers
+    safeSend(popupWindow, IPC.PRICES_UPDATE, updates)
+    safeSend(settingsWindow, IPC.PRICES_UPDATE, updates)
+
+    // Evaluate alerts
+    if (alertEngine) {
+      alertEngine.evaluate(stockDataService!.getAllPrices().reduce((map, p) => {
+        map.set(p.symbol, p)
+        return map
+      }, new Map()))
+    }
+  })
+
+  stockDataService.on('source-change', (source) => {
+    safeSend(popupWindow, IPC.DATA_SOURCE, source)
+  })
+
+  // Alert engine
+  alertEngine = new AlertEngine()
+
+  alertEngine.on('pulse-state', (event: PulseStateEvent) => {
+    const settings = store.getSettings()
+    if (settings.animationsEnabled) {
+      if (overlayWindow && !overlayWindow.isDestroyed()) {
+        // Cancel any pending hide from a previous animation
+        if (pulseHideTimeout) {
+          clearTimeout(pulseHideTimeout)
+          pulseHideTimeout = null
+        }
+
+        overlayWindow.show()
+        // Delay send by one tick so the window is fully visible before we send
+        setImmediate(() => {
+          if (overlayWindow && !overlayWindow.isDestroyed()) {
+            try { overlayWindow.webContents.send(IPC.PULSE_STATE, event) } catch { /* ignore */ }
+          }
+        })
+
+        // Hide overlay after flying animation completes — reset if a new one fires first
+        if (event.state === 'flying') {
+          pulseHideTimeout = setTimeout(() => {
+            pulseHideTimeout = null
+            if (overlayWindow && !overlayWindow.isDestroyed()) {
+              try { overlayWindow.webContents.send(IPC.PULSE_STATE, { state: 'idle' }) } catch { /* ignore */ }
+              setTimeout(() => {
+                if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.hide()
+              }, 500)
+            }
+          }, 6000)
+        }
+      }
+    }
+  })
+
+  // Start data service
+  if (symbols.length > 0) {
+    stockDataService.start(
+      symbols,
+      settings.finnhubApiKey || undefined,
+      settings.yahooIntervalSeconds * 1000
+    )
+  }
+}
+
+app.whenReady().then(() => {
+  setupAppMenu()
+  createTray()
+  popupWindow = createPopupWindow()
+  settingsWindow = createSettingsWindow()
+  overlayWindow = createOverlayWindow()
+  setupIPC()
+  startServices()
+})
+
+app.on('window-all-closed', (e: Event) => {
+  // Prevent app from quitting when windows are closed
+  e.preventDefault()
+})
+
+// Keep the app running even when all windows are closed
+app.on('activate', () => {
+  if (popupWindow && !popupWindow.isVisible()) {
+    popupWindow.show()
+  }
+})

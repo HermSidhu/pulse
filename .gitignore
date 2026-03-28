@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build output
+out/
+dist/
+
+# electron-vite cache
+.vite/
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment
+.env
+.env.local
+
+# Editor
+.vscode/
+.idea/
+
+# Iconset (generated from SVG via scripts)
+resources/pulse.iconset/
+
+# Electron builder cache
+.electron-builder-cache/
+
+# npm
+package-lock.json
+
+# Secrets / signing
+*.p12
+*.mobileprovision
+entitlements.plist
