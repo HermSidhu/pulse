@@ -32,7 +32,24 @@ resources/pulse.iconset/
 # npm
 package-lock.json
 
-# Secrets / signing
+# Secrets / signing / Apple Developer
 *.p12
+*.p8
+*.cer
 *.mobileprovision
-entitlements.plist
+*.provisionprofile
+embedded.provisionprofile
+dev.assets/
+.env.signing
+
+# API keys / tokens
+.env.production
+.env.*.local
+
+# Electron builder output
+*.dmg
+*.zip
+*.blockmap
+*.snap
+*.AppImage
+builder-effective-config.yaml

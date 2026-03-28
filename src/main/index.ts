@@ -7,6 +7,7 @@ import { StockDataService } from './services/stockDataService'
 import { AlertEngine } from './services/alertEngine'
 import type { Alert, PulseStateEvent } from '../shared/types'
 import { IPC, DURATION_MS } from '../shared/types'
+import { autoUpdater } from 'electron-updater'
 
 // Route traffic through Proxyman in dev for network inspection
 // Proxyman listens on 9090 by default — toggle with PROXYMAN=1
@@ -519,6 +520,11 @@ app.whenReady().then(() => {
   overlayWindow = createOverlayWindow()
   setupIPC()
   startServices()
+
+  // Check for updates silently (only works in packaged builds)
+  autoUpdater.autoDownload = true
+  autoUpdater.autoInstallOnAppQuit = true
+  autoUpdater.checkForUpdatesAndNotify()
 })
 
 app.on('window-all-closed', (e: Event) => {
