@@ -1,7 +1,7 @@
 import bmcQr from '../../assets/bmc-qr.png'
 import './SupportTab.css'
 
-const BMC_URL = 'https://www.buymeacoffee.com/hermsidhu'
+const BMC_URL = 'https://buymeacoffee.com/hermsidhu'
 
 export default function SupportTab() {
   return (

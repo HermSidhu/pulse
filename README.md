@@ -79,7 +79,7 @@ npm run package
 
 If Pulse saves you from missing a trade, consider buying me a coffee ☕
 
-<a href="https://www.buymeacoffee.com/hermsidhu">
+<a href="https://buymeacoffee.com/hermsidhu">
   <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="50" />
 </a>
 
